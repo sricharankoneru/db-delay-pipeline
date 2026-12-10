@@ -19,13 +19,18 @@ job.init(args['JOB_NAME'], args)
 
 # ------------------------------------------------------------
 # STEP 1: Read the raw table from the Glue Data Catalog
-# This does NOT load raw files manually — it uses the table
-# definition your crawler (or manual DDL) already created.
 # ------------------------------------------------------------
 raw_dyf = glueContext.create_dynamic_frame.from_catalog(
     database="db_delay_pipeline",
     table_name="raw"
 )
+
+# trip_id and stop_id mix numbers and text (e.g. 8030 and "2f2b").
+# Force both to text so Parquet gets a simple column, not a {long, string} struct.
+raw_dyf = raw_dyf.resolveChoice(specs=[
+    ("trip_id", "cast:string"),
+    ("stop_id", "cast:string"),
+])
 
 # Convert to a Spark DataFrame — easier to work with for filtering/deduping
 raw_df = raw_dyf.toDF()
@@ -53,19 +58,16 @@ print(f"Deduplicated record count: {deduped_df.count()}")
 
 # ------------------------------------------------------------
 # STEP 3: Write to curated zone as partitioned Parquet
-# Parquet is columnar and compressed — much faster and cheaper
-# to query in Athena than raw CSV, especially as data grows.
+# The job reads ALL raw data on every run, so it must REPLACE the day-folders
+# instead of adding another copy each time. With "dynamic" partition overwrite,
+# only the day-folders contained in the data are replaced. Running the job twice
+# gives the same result as running it once.
 # ------------------------------------------------------------
-curated_dyf = DynamicFrame.fromDF(deduped_df, glueContext, "curated_dyf")
+spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
 
-glueContext.write_dynamic_frame.from_options(
-    frame=curated_dyf,
-    connection_type="s3",
-    connection_options={
-        "path": "s3://db-delay-pipeline-sricharan-274535057566-eu-central-1-an/curated/",
-        "partitionKeys": ["year", "month", "day"]
-    },
-    format="parquet"
-)
+deduped_df.write \
+    .mode("overwrite") \
+    .partitionBy("year", "month", "day") \
+    .parquet("s3://db-delay-pipeline-sricharan-274535057566-eu-central-1-an/curated/")
 
 job.commit()
